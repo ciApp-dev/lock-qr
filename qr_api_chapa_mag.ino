@@ -33,10 +33,7 @@ const unsigned long WIFI_RETRY_INTERVAL = 30000;
 const unsigned long SYNC_INTERVAL = 3600000;
 const unsigned long SYNC_RETRY_INTERVAL = 300000;
 
-// Ventana anti-rebote para lecturas repetidas del mismo código
-const unsigned long COOLDOWN_MISMO_CODIGO = 2500;
-unsigned long ultimoCodigoLeido = 0;
-unsigned long tiempoUltimoCodigoLeido = 0;
+// No se aplica cooldown por codigo: un QR autorizado puede leerse consecutivamente.
 
 // =====================================================
 // PINES LECTOR QR
@@ -136,10 +133,11 @@ unsigned long ultimoIntentoSync = 0;
 const unsigned long tiempoApertura = 4000;
 const unsigned long debounceSensor = 50;
 
-int estadosEstables[NUM_SENSORES];
-int ultimasLecturas[NUM_SENSORES];
-
-unsigned long tiemposCambio[NUM_SENSORES];
+// Eventos de botones capturados por interrupcion para no depender del tiempo
+// que tarde el loop atendiendo WiFi, servidor web o validaciones QR.
+volatile uint8_t sensoresPendientes = 0;
+portMUX_TYPE muxSensores = portMUX_INITIALIZER_UNLOCKED;
+unsigned long ultimoEventoSensor[NUM_SENSORES] = {0, 0, 0, 0};
 
 // =====================================================
 // CONTROL NO BLOQUEANTE DE PUERTA
@@ -183,10 +181,15 @@ void abrirPuerta();
 void actualizarPuerta();
 
 void feedbackConcedido();
+void feedbackAperturaSensor();
 void feedbackDenegado();
 void actualizarFeedback();
 
 void revisarSensoresSalida();
+void IRAM_ATTR sensor0ISR();
+void IRAM_ATTR sensor1ISR();
+void IRAM_ATTR sensor2ISR();
+void IRAM_ATTR sensor3ISR();
 bool codigoExisteEnBaseLocal(unsigned long codigo);
 void validarAccesoLocal(unsigned long codigo);
 void validarAcceso(unsigned long codigo);
@@ -219,13 +222,17 @@ void setup() {
   digitalWrite(PIN_BEEP_LECTOR, HIGH);
 
   // SENSORES (4 ENTRADAS)
+  // Se conserva la activacion en LOW: contacto NO entre GPIO y GND.
   for (int i = 0; i < NUM_SENSORES; i++) {
     pinMode(pinesSensores[i], INPUT_PULLUP);
-    int lecturaInicial = digitalRead(pinesSensores[i]);
-    estadosEstables[i] = lecturaInicial;
-    ultimasLecturas[i] = lecturaInicial;
-    tiemposCambio[i] = millis();
   }
+
+  // Las interrupciones registran la pulsacion aunque alguna tarea tarde
+  // en devolver el control al loop principal.
+  attachInterrupt(digitalPinToInterrupt(pinesSensores[0]), sensor0ISR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(pinesSensores[1]), sensor1ISR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(pinesSensores[2]), sensor2ISR, FALLING);
+  attachInterrupt(digitalPinToInterrupt(pinesSensores[3]), sensor3ISR, FALLING);
 
   // LITTLEFS
   Serial.println("[INICIO] Creando mutex LittleFS...");
@@ -729,6 +736,15 @@ void feedbackConcedido() {
   momentoAperturaQR = millis() + 1000;
 }
 
+// Reproduce el mismo sonido y señal luminosa de un QR valido,
+// pero sin programar una segunda apertura: el sensor abre inmediatamente.
+void feedbackAperturaSensor() {
+  digitalWrite(PIN_LED_LECTOR, LOW);
+  digitalWrite(PIN_BEEP_LECTOR, LOW);
+  feedbackActual = FEEDBACK_GRANTED;
+  siguienteFeedback = millis() + 1000;
+}
+
 void feedbackDenegado() {
   feedbackActual = FEEDBACK_DENIED;
   pasoFeedbackDenegado = 0;
@@ -763,22 +779,51 @@ void actualizarFeedback() {
   }
 }
 
+// Las ISR unicamente registran que hubo un flanco de activacion.
+// Toda la logica de apertura y Serial se ejecuta fuera de la interrupcion.
+void IRAM_ATTR sensor0ISR() {
+  portENTER_CRITICAL_ISR(&muxSensores);
+  sensoresPendientes |= (1U << 0);
+  portEXIT_CRITICAL_ISR(&muxSensores);
+}
+
+void IRAM_ATTR sensor1ISR() {
+  portENTER_CRITICAL_ISR(&muxSensores);
+  sensoresPendientes |= (1U << 1);
+  portEXIT_CRITICAL_ISR(&muxSensores);
+}
+
+void IRAM_ATTR sensor2ISR() {
+  portENTER_CRITICAL_ISR(&muxSensores);
+  sensoresPendientes |= (1U << 2);
+  portEXIT_CRITICAL_ISR(&muxSensores);
+}
+
+void IRAM_ATTR sensor3ISR() {
+  portENTER_CRITICAL_ISR(&muxSensores);
+  sensoresPendientes |= (1U << 3);
+  portEXIT_CRITICAL_ISR(&muxSensores);
+}
+
 void revisarSensoresSalida() {
+  uint8_t pendientes;
+
+  portENTER_CRITICAL(&muxSensores);
+  pendientes = sensoresPendientes;
+  sensoresPendientes = 0;
+  portEXIT_CRITICAL(&muxSensores);
+
+  unsigned long ahora = millis();
+
   for (int i = 0; i < NUM_SENSORES; i++) {
-    int lectura = digitalRead(pinesSensores[i]);
-    if (lectura != ultimasLecturas[i]) {
-      tiemposCambio[i] = millis();
-      ultimasLecturas[i] = lectura;
-    }
-    if (millis() - tiemposCambio[i] >= debounceSensor) {
-      if (lectura != estadosEstables[i]) {
-        estadosEstables[i] = lectura;
-        if (estadosEstables[i] == LOW) {
-          Serial.print(">> SENSOR DE SALIDA ");
-          Serial.print(i + 1);
-          Serial.println(" ACTIVADO");
-          abrirPuerta();
-        }
+    if (pendientes & (1U << i)) {
+      // Antirrebote por boton; no bloquea el loop.
+      if (ahora - ultimoEventoSensor[i] >= debounceSensor) {
+        ultimoEventoSensor[i] = ahora;
+        Serial.printf(">> BOTON DE SALIDA %d ACTIVADO (GPIO %d)\n",
+                      i + 1, pinesSensores[i]);
+        feedbackAperturaSensor();
+        abrirPuerta();
       }
     }
   }
@@ -861,15 +906,14 @@ void tareaValidacionOnline(void* parametro) {
 }
 
 void validarAcceso(unsigned long codigo) {
-  unsigned long ahora = millis();
-  if (codigo == ultimoCodigoLeido && (ahora - tiempoUltimoCodigoLeido) < COOLDOWN_MISMO_CODIGO) {
-    Serial.println("Lectura duplicada en ventana anti-rebote, ignorando...");
+  // No descartar el mismo codigo por haber sido leido hace unos segundos.
+  // Si ya hay una consulta online en curso, validar esta lectura contra
+  // la base local en lugar de ignorarla silenciosamente.
+  if (validacionEnCurso) {
+    Serial.println("Validacion online ocupada; comprobando este codigo en base local.");
+    validarAccesoLocal(codigo);
     return;
   }
-  ultimoCodigoLeido = codigo;
-  tiempoUltimoCodigoLeido = ahora;
-
-  if (validacionEnCurso) return;
 
   if (WiFi.status() != WL_CONNECTED || syncTaskRunning) {
     validarAccesoLocal(codigo);
